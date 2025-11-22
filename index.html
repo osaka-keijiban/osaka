@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Osaka HapCounter</title>
+  <style>
+    :root{
+      --bg:#0f1115; --card:#151923; --muted:#8b97a7; --text:#e6edf3; --accent:#5dd0ff;
+      --ok:#20c997; --warn:#ffcc00; --border:#232a36;
+    }
+    @media (prefers-color-scheme: light){
+      :root{ --bg:#ffffff; --card:#f6f8fa; --muted:#526177; --text:#0b1220; --accent:#0066cc; --ok:#21a179; --warn:#b58900; --border:#e5e7eb; }
+    }
+    *{ box-sizing:border-box }
+    body{ margin:0; font:14px/1.6 ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto; background:var(--bg); color:var(--text); }
+    .wrap{ max-width:1100px; margin:24px auto; padding:0 16px; }
+    header{ display:flex; gap:12px; align-items:center; justify-content:space-between; margin-bottom:16px; }
+    h1{ margin:0; font-size:20px; letter-spacing:.2px }
+    .muted{ color:var(--muted) }
+    .badge{ display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; border:1px solid var(--border); background:var(--card); }
+    .controls{ display:flex; gap:8px; align-items:center; flex-wrap:wrap }
+    button, select{ background:var(--card); color:var(--text); border:1px solid var(--border); border-radius:10px; padding:8px 10px; cursor:pointer; }
+    button:hover{ border-color:var(--accent) }
+    table{ width:100%; border-collapse:separate; border-spacing:0; overflow:hidden; border-radius:16px; }
+    thead th{ position:sticky; top:0; z-index:1; background:var(--card); }
+    th, td{ padding:12px; border-bottom:1px solid var(--border); text-align:left; }
+    tbody tr:hover{ background:rgba(93,208,255,.06) }
+    .chip{ font-size:12px; padding:2px 8px; border-radius:999px; border:1px solid var(--border); background:var(--card); display:inline-block; }
+    .open{ color:var(--ok) } .closed{ color:#e25555 }
+    .count{ font-weight:700; font-variant-numeric:tabular-nums; }
+    .footer{ margin-top:16px; display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap }
+    a{ color:var(--accent); text-decoration:none }
+    a:hover{ text-decoration:underline }
+    .brandDot{ width:10px; height:10px; border-radius:50%; display:inline-block; vertical-align:middle; margin-right:6px; border:1px solid var(--border) }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>Osaka HapCounter <span class="badge">MVP</span></h1>
+      <div class="controls">
+        <span class="muted" id="updatedAt">更新: --:--:--</span>
+        <button id="refreshBtn" title="再読み込み">再読み込み</button>
+        <select id="sortSel" title="並び替え">
+          <option value="count-desc">件数 多い順</option>
+          <option value="alpha-asc">店舗名 A→Z</option>
+        </select>
+      </div>
+    </header>
+
+    <table id="tbl">
+      <thead>
+        <tr>
+          <th>店舗</th>
+          <th>件数</th>
+          <th>状態</th>
+          <th>更新</th>
+          <th>リンク</th>
+        </tr>
+      </thead>
+      <tbody id="tbody"></tbody>
+    </table>
+
+    <div class="footer">
+      <div class="muted">※ 営業時間外はCSV運用で「当日BBS件数」に切替推奨。</div>
+      <div class="muted">Auto refresh: 10秒</div>
+    </div>
+  </div>
+
+<script>
+const CONFIG = {
+  CSV_URL: "https://docs.google.com/spreadsheets/d/e/2PACX-1vTa9KW-kKJHtgIWjls28dPsoxB15xhMt1tYSb26UVhFPHz_B80fiHqUT0TVHoK3UpzJom4TvaKOgIDq/pub?output=csv",
+  AUTO_REFRESH_MS: 10000
+};
+
+function parseCSV(text){
+  const rows = [];
+  let r = []; let i = 0; let cell = ""; let inQ = false;
+  while (i < text.length){
+    const ch = text[i];
+    if (ch === '"'){
+      if (inQ && text[i+1] === '"'){ cell += '"'; i++; }
+      else inQ = !inQ;
+    } else if (ch === ',' && !inQ){
+      r.push(cell); cell = "";
+    } else if ((ch === '\n' || ch === '\r') && !inQ){
+      if (cell.length || r.length) { r.push(cell); rows.push(r); r = []; cell = ""; }
+      if (ch === '\r' && text[i+1] === '\n') i++;
+    } else {
+      cell += ch;
+    }
+    i++;
+  }
+  if (cell.length || r.length){ r.push(cell); rows.push(r); }
+  return rows;
+}
+
+function toObjects(rows){
+  if (!rows.length) return [];
+  const header = rows[0].map(h => h.trim());
+  return rows.slice(1).map(cols => {
+    const obj = {};
+    header.forEach((h, idx) => obj[h] = (cols[idx] || "").trim());
+    return obj;
+  });
+}
+
+function parseTimeHM(t){
+  if (!t) return null;
+  const m = /^(\d{1,2}):(\d{2})$/.exec(t.trim());
+  if (!m) return null;
+  return +m[1] * 60 + +m[2];
+}
+
+function isOpenNow(row, now = new Date()){
+  const dow = now.getDay();
+  const weekend = (dow === 0 || dow === 5 || dow === 6); // 金土日を週末扱い
+  const openS  = weekend ? (row.hours_weekend_open  || row.hours_weekday_open)  : row.hours_weekday_open;
+  const closeS = weekend ? (row.hours_weekend_close || row.hours_weekday_close) : row.hours_weekday_close;
+  const o = parseTimeHM(openS), c = parseTimeHM(closeS);
+  if (o == null || c == null) return false;
+  const m = now.getHours() * 60 + now.getMinutes();
+  if (o <= c){          // 日跨ぎなし
+    return m >= o && m < c;
+  }
+  return m >= o || m < c; // 日跨ぎあり
+}
+
+function brandDot(color){
+  const c = (color || "").match(/^#?[0-9a-fA-F]{6}$/)
+    ? (color.startsWith("#") ? color : ("#" + color))
+    : "transparent";
+  return `<span class="brandDot" style="background:${c}"></span>`;
+}
+
+function sanitizeURL(u){
+  try{
+    const x = new URL(u);
+    return x.href;
+  }catch{
+    return "";
+  }
+}
+
+async function loadData(){
+  const updatedAt = document.getElementById("updatedAt");
+  const tbody = document.getElementById("tbody");
+  try{
+    const res = await fetch(CONFIG.CSV_URL, { cache: "no-store" });
+    if (!res.ok) throw new Error("CSV fetch failed " + res.status);
+    const txt = await res.text();
+    const rows = toObjects(parseCSV(txt));
+
+    rows.forEach(r => {
+      r.count = (r.count && !isNaN(+r.count)) ? +r.count : 0;
+      r._open = isOpenNow(r);
+    });
+
+    const sortSel = document.getElementById("sortSel").value;
+    rows.sort((a, b) => {
+      if (sortSel === "alpha-asc")
+        return (a.store_name || "").localeCompare(b.store_name || "");
+      const ca = +a.count || 0, cb = +b.count || 0;
+      if (cb !== ca) return cb - ca;
+      const pa = +(a.priority_rank || 999), pb = +(b.priority_rank || 999);
+      if (pa !== pb) return pa - pb;
+      return (a.store_name || "").localeCompare(b.store_name || "");
+    });
+
+    tbody.innerHTML = rows.map(r => {
+      const bbs   = sanitizeURL(r.bbs_url || "");
+      const badge = r._open
+        ? `<span class="chip open">営業中</span>`
+        : `<span class="chip closed">営業時間外</span>`;
+      const name  = r.store_name || "(無名)";
+      const cnt   = `<span class="count">${r.count}</span>`;
+      const brand = brandDot(r.brand_color_hex);
+      const link  = bbs
+        ? `<a href="${bbs}" target="_blank" rel="noopener">BBS</a>`
+        : `<span class="muted">—</span>`;
+      const now   = new Date();
+      const time  = now.toLocaleTimeString("ja-JP", { hour12:false });
+      return `<tr>
+        <td>${brand}${name}</td>
+        <td>${cnt}</td>
+        <td>${badge}</td>
+        <td>${time}</td>
+        <td>${link}</td>
+      </tr>`;
+    }).join("");
+
+    updatedAt.textContent = "更新: " + new Date().toLocaleTimeString("ja-JP",{hour12:false});
+  }catch(e){
+    updatedAt.textContent = "更新に失敗しました";
+    tbody.innerHTML = `<tr><td colspan="5" class="muted">CSVのURLにアクセスできません。</td></tr>`;
+    console.error(e);
+  }
+}
+
+document.getElementById("refreshBtn").addEventListener("click", loadData);
+document.getElementById("sortSel").addEventListener("change", loadData);
+loadData();
+setInterval(loadData, CONFIG.AUTO_REFRESH_MS);
+</script>
+</body>
+</html>
